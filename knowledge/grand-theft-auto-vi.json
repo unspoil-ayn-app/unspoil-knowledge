@@ -1,5 +1,5 @@
 {
- "v": 20261219,
+ "v": 20261225,
  "title": "Grand Theft Auto VI",
  "release": "2026-11-19",
  "names": [
@@ -146,5 +146,6 @@
   "swim for it or no surrender",
   "the end of the road mission"
  ],
- "year": 2026
+ "year": 2026,
+ "kind": "game"
 }

@@ -1,5 +1,5 @@
 {
- "v": 20261219,
+ "v": 20261225,
  "title": "Avengers: Doomsday",
  "release": "2026-12-18",
  "names": [
@@ -41,7 +41,15 @@
   "Hayley Atwell",
   "Kathryn Newton",
   "Mabel Cadena",
-  "Hailee Steinfeld"
+  "Hailee Steinfeld",
+  "Owen Wilson",
+  "Iman Vellani",
+  "Tenoch Huerta Mejía",
+  "Alex Livinalli",
+  "Elizabeth Olsen",
+  "Hugh Jackman",
+  "Ryan Reynolds",
+  "Tobey Maguire"
  ],
  "characters": [
   "Thor",
@@ -116,7 +124,22 @@
   "Nightcrawler",
   "Kurt Wagner",
   "M'Baku",
-  "Valkyrie"
+  "Valkyrie",
+  "U.S",
+  "Xu Shang-Chi",
+  "Mobius M",
+  "Nightcrawler:A blue-skinned",
+  "Ava Starr",
+  "Raven Darkhölme",
+  "Mystique:A blue-skinned",
+  "Hawkeye",
+  "Kamala Khan",
+  "Ms",
+  "Wanda Maximoff",
+  "Logan",
+  "Wade Wilson",
+  "Peter Parker",
+  "Magneto: A powerful mutant"
  ],
  "hidden": [
   "Wanda",
@@ -316,5 +339,6 @@
   "who dies in doomsday",
   "wolverine and deadpool opening scene"
  ],
- "year": 2026
+ "year": 2026,
+ "kind": "movie"
 }

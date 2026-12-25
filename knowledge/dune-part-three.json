@@ -1,5 +1,5 @@
 {
- "v": 20261219,
+ "v": 20261225,
  "title": "Dune: Part Three",
  "release": "2026-12-18",
  "names": [
@@ -25,7 +25,8 @@
   "Isaach De Bankolé",
   "Léa Seydoux",
   "Lea Seydoux",
-  "Denis Villeneuve"
+  "Denis Villeneuve",
+  "Charlotte Rampling"
  ],
  "characters": [
   "Paul Atreides",
@@ -54,7 +55,12 @@
   "Shaddam IV",
   "Emperor Shaddam",
   "Fremen",
-  "Atreides"
+  "Atreides",
+  "Irulan Corrino: Paul's wife",
+  "Ghanima Atreides",
+  "Leto II Atreides",
+  "Reverend Mother Mohiam",
+  "Alia Atreides: Paul's sister"
  ],
  "hidden": [
   "Dune Messiah",
@@ -100,5 +106,6 @@
   "scytale succeed in killing paul",
   "who dies in dune part three"
  ],
- "year": 2026
+ "year": 2026,
+ "kind": "movie"
 }
