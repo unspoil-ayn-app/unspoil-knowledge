@@ -1,0 +1,60 @@
+name: Daily knowledge update
+
+# Runs every day, and can be run by hand from the Actions tab (button "Run workflow").
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write     # lets the job save the new files in this repository
+  actions: write      # lets the job re-enable itself (see "Keep the schedule alive" below)
+  models: read        # lets the job use GitHub Models (a free language model, no key) to write the premises
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Research and write the knowledge files
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}   # optional: leave this secret out and everything still works
+        run: python scripts/build_knowledge.py
+
+      # The premise bank: a short, spoiler-free "what is it about" for the titles that matter, written by a language model from the real source text and
+      # checked by hard rules. It uses GitHub Models with the workflow's own token (no key), then Gemini if the optional secret exists. A failure here never
+      # stops the rest: the files of the step above are saved anyway.
+      - name: Write premises
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/build_premises.py
+
+      # The learned prior: what spoiler talk sounds like this week, learned from the news (the cue words are removed first, so the model has to find the other
+      # words that go with spoiler stories). The apps add it to what they learn on the phone. It is only published when it predicts held-out examples well.
+      - name: Learn the weekly prior
+        continue-on-error: true
+        run: python scripts/train_prior.py
+
+      - name: Save the files
+        run: |
+          date -u +%FT%TZ > .keepalive
+          git config user.name  "unspoil-knowledge-bot"
+          git config user.email "unspoil-knowledge-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Daily update $(date -u +%F)" || echo "Nothing new today"
+          git push
+
+      # GitHub switches scheduled jobs off after 60 days without activity. The commit above is activity, and this
+      # step also re-enables the workflow through the API, which restarts the 60 day timer. Together they keep it alive.
+      - name: Keep the schedule alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable daily.yml --repo "$GITHUB_REPOSITORY" || true
