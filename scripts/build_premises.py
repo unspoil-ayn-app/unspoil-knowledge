@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""
+The premise bank: a short, spoiler-free "what is it about" sentence or two for every film, series, game and anime that matters.
+
+Why it exists: encyclopedia leads are production history ("development began in March, X attached as director", "stars A as B in an ensemble cast"), so no
+filter can turn them into a premise. This job gathers the real source text of each title (encyclopedia intro and opening of the story section, the official
+synopsis from TVMaze, AniList or Steam) and has a language model rewrite it as a premise, in the style of the Avengers: Doomsday line, then checks the result
+with hard rules before it is saved. A title whose sources do not say what the story is about gets no premise at all (never a guess).
+
+Models, tried in this order, the first that answers is used for the rest of the run:
+  1. GitHub Models  - needs no key: the workflow's own GITHUB_TOKEN (permission "models: read")
+  2. Google Gemini  - only when the repository secret GEMINI_API_KEY exists
+With neither, the job saves nothing new and the app keeps using the premises it already has.
+
+Output: premises/<xx>.json (xx = first two hex digits of sha1(key)), each {key: {"p": premise, "t": title, "y": year, "k": kind, "d": date}}.
+The app computes the same key and shard. Keys: slug(title)-year, and slug(title) when free. Existing premises are never rewritten.
+"""
+import os, re, sys, json, time, hashlib, urllib.request, urllib.parse, urllib.error
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import build_knowledge as bk          # get / jget / slug / discovery readers (same folder)
+
+PREM = os.path.join(ROOT, "premises")
+TRIED = os.path.join(ROOT, "premises-tried.json")      # when a title was last tried: a title the model could not answer is not tried again for two weeks
+WP = "https://en.wikipedia.org/w/api.php"
+BATCH = int(os.environ.get("PREMISE_BATCH", "6"))                 # titles per model call
+MAX_CALLS = int(os.environ.get("PREMISE_MAX_CALLS", "110"))      # model calls per run (about 650 titles a day)
+PAUSE = float(os.environ.get("PREMISE_PAUSE", "4.5"))            # seconds between calls (free tiers allow about 15 a minute)
+YEARS = [datetime.now(timezone.utc).year + d for d in (1, 0, -1)]
+
+# ------------------------------------------------------------------ rules a premise must satisfy
+BANNED = re.compile(r"(?i)\b(directed|director|producer|produced|screenplay|screenwriter|written by|starring|starred|cast of|casting|ensemble|actor|actress|portray|portrays|"
+                    r"played by|studio|production company|development of the|developed by|published by|publisher|release date|released (?:in|on)|premiered|premieres (?:in|on)|"
+                    r"box office|budget|trailer|franchise|cinematic universe|sequel|prequel|spin-?off|remake|reboot|installment|instalment|chapter|saga|trilogy|"
+                    r"part of the|follow-up|third|fourth|fifth|sixth|upcoming|forthcoming|critics?|reviews?|episodes?|netflix|hbo|disney\+?|amazon|apple tv|"
+                    r"dies|die|died|death|dead|killed|kills|murdered|reveals?|revealed|twist|ending|finale|betray|betrays|betrayed|sacrifice|sacrifices)\b")
+BAD_START = re.compile(r"(?i)^(the|this|a new)\s+(film|movie|series|show|game|anime|story|season|picture|adaptation|documentary)\b|^(it|he|she|they)\s+follows?\b|^follows?\b")
+
+
+def valid(p, title=""):
+    if not isinstance(p, str):
+        return False
+    p = p.strip()
+    if not (45 <= len(p) <= 260) or p[-1] not in ".!?":
+        return False
+    if len(re.findall(r"[.!?](?:\s|$)", p)) > 2:
+        return False
+    if BANNED.search(p) or BAD_START.search(p):
+        return False
+    if re.search(r"[A-Z][a-z]+(?:, [A-Z][a-z]+){2,}", p):            # a list of names
+        return False
+    if p.lower().startswith(title.lower() + " is ") or "http" in p or "\n" in p:
+        return False
+    return True
+
+
+# ------------------------------------------------------------------ the bank on disk
+def shard(key):
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:2]
+
+
+def load_bank():
+    bank = {}
+    if os.path.isdir(PREM):
+        for f in os.listdir(PREM):
+            if f.endswith(".json"):
+                try:
+                    bank.update(json.load(open(os.path.join(PREM, f), encoding="utf-8")))
+                except Exception:
+                    print("  ! unreadable", f)
+    return bank
+
+
+def save_bank(bank, dirty):
+    os.makedirs(PREM, exist_ok=True)
+    by = {}
+    for k, v in bank.items():
+        by.setdefault(shard(k), {})[k] = v
+    for s in dirty:
+        with open(os.path.join(PREM, s + ".json"), "w", encoding="utf-8") as f:
+            json.dump(dict(sorted(by.get(s, {}).items())), f, ensure_ascii=False, separators=(",", ":"))
+
+
+def keys_for(title, year):
+    base = bk.slug(clean_name(title))
+    return ([base + "-" + year] if year else []) + [base]
+
+
+def clean_name(t):
+    return re.sub(r"\s*\((?:\d{4} )?(?:[a-z ]*film|[a-z ]*series|[a-z ]*video game|[a-z ]*game|anime|tv series|miniseries)\)$", "", t, flags=re.I).strip()
+
+
+# ------------------------------------------------------------------ candidates
+def candidates():
+    out, seen = [], set()
+
+    def add(title, kind, year):
+        title = clean_name(title)
+        k = bk.slug(title) + "-" + (year or "")
+        if title and k not in seen:
+            seen.add(k)
+            out.append({"title": title, "kind": kind, "year": (year or "")[:4]})
+
+    for e in bk.load(os.path.join(HERE, "titles.json"), []):
+        add(e["title"], e.get("kind", "movie"), "")
+    for kind in ("movie", "series", "game", "anime"):
+        for e in bk.load(os.path.join(ROOT, "discovery", kind + ".json"), []):
+            add(e.get("n", ""), kind, e.get("y", ""))
+    for kind in ("movie", "game"):
+        try:
+            for e in bk.discover_wikidata(kind):
+                add(e["n"], kind, e["y"])
+        except Exception as ex:
+            print("  ! wikidata", type(ex).__name__)
+    try:
+        for e in bk.discover_tvmaze():
+            add(e["n"], "series", e["y"])
+    except Exception as ex:
+        print("  ! tvmaze", type(ex).__name__)
+    try:
+        for e in bk.discover_anilist():
+            add(e["n"], "anime", e["y"])
+    except Exception as ex:
+        print("  ! anilist", type(ex).__name__)
+    # the most linked articles of each recent year
+    for kind, cat in (("movie", "%d films"), ("game", "%d video games")):
+        for y in YEARS:
+            for off in (0, 50, 100):
+                u = WP + "?action=query&format=json&list=search&srlimit=50&srsort=incoming_links_desc&sroffset=%d&srsearch=%s" % (off, urllib.parse.quote('incategory:"%s"' % (cat % y)))
+                d = bk.jget(u)
+                for r in ((d or {}).get("query", {}).get("search", [])):
+                    if not re.match(r"(?i)^(list of|category:|\d{4} in )", r["title"]):
+                        add(r["title"], kind, str(y))
+    return out
+
+
+# ------------------------------------------------------------------ source text
+def strip_html(s):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s or "")).strip()
+
+
+def wp_find(title, kind, year):
+    suffix = {"movie": " film", "series": " television series", "game": " video game", "anime": " anime"}[kind]
+    d = bk.jget(WP + "?action=query&format=json&list=search&srlimit=3&srsearch=" + urllib.parse.quote(title + suffix + (" " + year if year else "")))
+    want = set(re.findall(r"[a-z0-9]+", title.lower()))
+    for r in ((d or {}).get("query", {}).get("search", [])):
+        got = set(re.findall(r"[a-z0-9]+", r["title"].lower())) - {"film", "series", "video", "game", "anime", "television"}
+        if want and want <= got | {"the", "a", "an"} and len(got - want) <= 4:
+            return r["title"]
+    return None
+
+
+def wp_text(page):
+    """(intro, story-section opening) of an article."""
+    d = bk.jget(WP + "?action=query&format=json&prop=extracts&explaintext=1&exsectionformat=wiki&redirects=1&titles=" + urllib.parse.quote(page), timeout=40)
+    txt = ""
+    for p in ((d or {}).get("query", {}).get("pages", {})).values():
+        txt = p.get("extract", "") or ""
+    intro = re.split(r"\n== ", txt, 1)[0].strip()
+    story = ""
+    for name in ("Premise", "Synopsis", "Plot", "Setting", "Story", "Gameplay"):
+        m = re.search(r"\n== %s ==\n(.*?)(?=\n== |\Z)" % name, txt, re.S)
+        if m:
+            story = m.group(1).strip()
+            break
+    return intro[:1400], story[:900]
+
+
+def official(title, kind, year):
+    try:
+        if kind == "series":
+            d = bk.jget("https://api.tvmaze.com/singlesearch/shows?q=" + urllib.parse.quote(title))
+            if d and bk.slug(d.get("name", "")) == bk.slug(title):
+                return strip_html(d.get("summary"))
+        if kind == "anime":
+            q = "query($s:String){Media(search:$s,type:ANIME){title{english romaji} description(asHtml:false)}}"
+            req = urllib.request.Request("https://graphql.anilist.co", data=json.dumps({"query": q, "variables": {"s": title}}).encode(), headers={"Content-Type": "application/json", "User-Agent": bk.UA})
+            m = json.loads(urllib.request.urlopen(req, timeout=25).read())["data"]["Media"]
+            names = [bk.slug(m["title"].get("english") or ""), bk.slug(m["title"].get("romaji") or "")]
+            if bk.slug(title) in names:
+                return strip_html(m.get("description"))
+        if kind == "game":
+            d = bk.jget("https://store.steampowered.com/api/storesearch/?l=english&cc=us&term=" + urllib.parse.quote(title))
+            for it in ((d or {}).get("items", []))[:3]:
+                if bk.slug(it.get("name", "")) == bk.slug(title):
+                    a = bk.jget("https://store.steampowered.com/api/appdetails?l=english&appids=%s" % it["id"])
+                    return strip_html(((a or {}).get(str(it["id"]), {}).get("data") or {}).get("short_description"))
+    except Exception as ex:
+        print("  ! official", title[:30], type(ex).__name__)
+    return ""
+
+
+def source_for(c):
+    parts = []
+    off = official(c["title"], c["kind"], c["year"])
+    if off:
+        parts.append("Official synopsis: " + off[:900])
+    page = wp_find(c["title"], c["kind"], c["year"])
+    if page:
+        intro, story = wp_text(page)
+        if intro:
+            parts.append("Encyclopedia intro: " + intro)
+        if story:
+            parts.append("Opening of the story section (setup only): " + story)
+    return "\n".join(parts)[:3000]
+
+
+# ------------------------------------------------------------------ the language model
+SYSTEM = (
+    "You write the premise of a film, series, game or anime for a spoiler-free app. One or two sentences, at most 230 characters in all, present tense. "
+    "Example of the style: \"Earth's mightiest heroes, joined by the Fantastic Four and other teams, face a threat that reaches across the multiverse and is tied to Doctor Doom.\" "
+    "It says what the story is about and what is at stake, and makes a person want to watch or play it. "
+    "Never mention actors, cast, director, writer, studio, production, development, release dates, box office, reviews, awards, sequels, prequels, franchise or saga positioning "
+    "('third film', 'chapter'), and never start with 'The film', 'The movie', 'The series', 'The game', 'This', 'It follows' or 'Follows'. "
+    "No spoilers: only the opening situation, never a death, twist, betrayal, reveal or ending. Use only facts found in the given source text; if the source text does not say "
+    "what the story is about, answer null for that item. Reply with JSON only: {\"items\":[{\"i\":<number>,\"premise\":<string or null>}]}.")
+
+DEAD = set()
+
+
+def post(url, headers, body, timeout=90):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=dict({"Content-Type": "application/json", "User-Agent": bk.UA}, **headers))
+    return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace"))
+
+
+def providers():
+    p = []
+    if os.environ.get("GITHUB_TOKEN"):
+        for m in os.environ.get("PREMISE_MODELS", "openai/gpt-4.1-mini,openai/gpt-4o-mini").split(","):
+            p.append(("github:" + m, "github", m.strip()))
+    if os.environ.get("GEMINI_API_KEY"):
+        for m in os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.0-flash,gemini-flash-latest").split(","):
+            p.append(("gemini:" + m, "gemini", m.strip()))
+    return p
+
+
+def ask_model(user_text):
+    """Returns the model's raw text, or None when every provider is out of reach right now."""
+    for name, kind, model in providers():
+        if name in DEAD:
+            continue
+        for attempt in range(3):
+            try:
+                if kind == "github":
+                    d = post("https://models.github.ai/inference/chat/completions",
+                             {"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"], "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+                             {"model": model, "temperature": 0.4, "response_format": {"type": "json_object"},
+                              "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_text}]})
+                    return d["choices"][0]["message"]["content"]
+                d = post("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+                         {"systemInstruction": {"parts": [{"text": SYSTEM}]}, "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+                          "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}})
+                return d["candidates"][0]["content"]["parts"][0]["text"]
+            except urllib.error.HTTPError as e:
+                print("  ! %s HTTP %s" % (name, e.code))
+                if e.code == 429:
+                    time.sleep(20 * (attempt + 1))
+                    continue
+                if e.code in (401, 403):
+                    DEAD.update(n for n, k, _ in providers() if k == kind)          # no access with this credential: skip every model of it
+                else:
+                    DEAD.add(name)                                                    # unknown model or bad request: next model
+                break
+            except Exception as ex:
+                print("  ! %s %s" % (name, type(ex).__name__))
+                time.sleep(5)
+        else:
+            DEAD.add(name)
+    return None
+
+
+def write_premises(items):
+    """items: list of dicts with title, kind, year, source. Returns {index: premise} for the ones that passed every rule."""
+    payload = [{"i": i, "title": c["title"], "kind": c["kind"], "year": c["year"], "source": c["source"]} for i, c in enumerate(items)]
+    raw = ask_model("Write the premise for each item.\n\n" + json.dumps(payload, ensure_ascii=False))
+    out = {}
+    if not raw:
+        return out
+    try:
+        arr = json.loads(re.search(r"\{.*\}", raw, re.S).group(0))["items"]
+    except Exception:
+        print("  ! unreadable answer")
+        return out
+    for a in arr:
+        try:
+            i = int(a["i"]); p = a.get("premise")
+        except Exception:
+            continue
+        if 0 <= i < len(items) and valid(p, items[i]["title"]):
+            out[i] = p.strip()
+        elif p:
+            print("  - rejected:", str(p)[:90])
+    return out
+
+
+def main():
+    if not providers():
+        print("No model available (no GITHUB_TOKEN and no GEMINI_API_KEY): the premise bank stays as it is.")
+        return
+    bank = load_bank()
+    print("bank has", len(bank), "premises; models:", [n for n, _, _ in providers()])
+    tried = bk.load(TRIED, {})
+    today = datetime.now(timezone.utc)
+
+    def recently(c, days):
+        t = tried.get(keys_for(c["title"], c["year"])[0])
+        try:
+            return t is not None and (today - datetime.strptime(t, "%Y-%m-%d").replace(tzinfo=timezone.utc)).days < days
+        except Exception:
+            return False
+
+    todo = [c for c in candidates() if not any(k in bank for k in keys_for(c["title"], c["year"])[:1]) and not recently(c, 14)]
+    print(len(todo), "titles without a premise; budget", MAX_CALLS * BATCH)
+    dirty, calls, added, skipped = set(), 0, 0, 0
+
+    def flush(batch):
+        nonlocal calls, added
+        got = write_premises(batch); calls += 1
+        if got or providers():
+            for c2 in batch:
+                tried[keys_for(c2["title"], c2["year"])[0]] = today.strftime("%Y-%m-%d")
+        for i, p in got.items():
+            c2 = batch[i]
+            for j, k in enumerate(keys_for(c2["title"], c2["year"])):
+                if j == 0 or k not in bank:
+                    bank[k] = {"p": p, "t": c2["title"], "y": c2["year"], "k": c2["kind"], "d": datetime.now(timezone.utc).strftime("%Y-%m-%d")}
+                    dirty.add(shard(k))
+            added += 1
+
+    ready = []
+    for c in todo:
+        if calls >= MAX_CALLS or all(n in DEAD for n, _, _ in providers()):
+            break
+        c["source"] = source_for(c)
+        if len(c["source"]) < 120:
+            skipped += 1                       # the sources say nothing about the story: no premise, never a guess
+            tried[keys_for(c["title"], c["year"])[0]] = today.strftime("%Y-%m-%d")
+            continue
+        ready.append(c)
+        if len(ready) < BATCH:
+            continue
+        flush(ready); ready = []
+        time.sleep(PAUSE)
+    if ready and calls < MAX_CALLS and not all(n in DEAD for n, _, _ in providers()):
+        flush(ready)
+    save_bank(bank, dirty)
+    with open(TRIED, "w", encoding="utf-8") as f:
+        json.dump(dict(sorted(tried.items())[-6000:]), f, separators=(",", ":"))
+    print("added", added, "premises in", calls, "calls; skipped (no usable source):", skipped)
+
+
+if __name__ == "__main__":
+    main()
