@@ -15,7 +15,7 @@ With neither, the job saves nothing new and the app keeps using the premises it 
 Output: premises/<xx>.json (xx = first two hex digits of sha1(key)), each {key: {"p": premise, "t": title, "y": year, "k": kind, "d": date}}.
 The app computes the same key and shard. Keys: slug(title)-year, and slug(title) when free. Existing premises are never rewritten.
 """
-import os, re, sys, json, time, hashlib, urllib.request, urllib.parse, urllib.error
+import os, re, sys, json, time, hashlib, shutil, subprocess, tempfile, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,7 +124,7 @@ def candidates():
         for e in bk.discover_anilist():
             add(e["n"], "anime", e["y"])
     except Exception as ex:
-        print("  ! anilist", type(ex).__name__)
+        print("  ! anilist", type(ex).__name__, getattr(ex, "code", ""))
     # the most linked articles of each recent year
     for kind, cat in (("movie", "%d films"), ("game", "%d video games")):
         for y in YEARS:
@@ -221,9 +221,108 @@ SYSTEM = (
 DEAD = set()
 
 
-def post(url, headers, body, timeout=90):
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=dict({"Content-Type": "application/json", "User-Agent": bk.UA}, **headers))
-    return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace"))
+class ApiError(Exception):
+    def __init__(self, code, body):
+        Exception.__init__(self, "HTTP %s" % code)
+        self.code, self.body = code, body
+
+
+def decode(text, code=200):
+    """The answer of a model service as a Python object, whatever form it came in: plain JSON, with a byte-order mark, with text around it, or as server-sent events."""
+    t = (text or "").lstrip("\ufeff").strip()
+    if not t.startswith("data:"):
+        try:
+            return json.loads(t)
+        except ValueError:
+            pass
+        i = t.find("{")
+        if i >= 0:
+            try:
+                return json.JSONDecoder().raw_decode(t[i:])[0]
+            except ValueError:
+                pass
+    else:
+        parts = []
+        for line in t.splitlines():
+            if line.startswith("data:") and "[DONE]" not in line:
+                try:
+                    d = json.loads(line[5:].strip())
+                    parts.append(((d.get("choices") or [{}])[0].get("delta") or {}).get("content") or "")
+                except ValueError:
+                    pass
+        if parts:
+            return {"choices": [{"message": {"content": "".join(parts)}}]}
+    print("  ! unreadable body (HTTP %s): %r" % (code, t[:300]))
+    raise ValueError("unreadable body")
+
+
+def post(url, headers, body, timeout=120):
+    """POST a JSON body. Uses curl when it exists (follows redirects, handles compression, exactly like the services' own documentation), else urllib."""
+    payload = json.dumps(body)
+    hdrs = {"Content-Type": "application/json", "User-Agent": bk.UA, "Accept-Encoding": "identity"}
+    hdrs.update(headers)
+    curl = shutil.which("curl")
+    if curl:
+        fd, path = tempfile.mkstemp(); os.close(fd); os.chmod(path, 0o600)
+        try:
+            with open(path, "w") as f:
+                f.write("\n".join("%s: %s" % (k, v) for k, v in hdrs.items()) + "\n")       # headers in a file: the keys never appear in a command line
+            r = subprocess.run([curl, "-sS", "-L", "--compressed", "-m", str(timeout), "-X", "POST", "-H", "@" + path, "--data-binary", "@-", "-w", "\n__STATUS__%{http_code}", url],
+                               input=payload.encode("utf-8"), capture_output=True, timeout=timeout + 30)
+        finally:
+            try: os.remove(path)
+            except OSError: pass
+        out = r.stdout.decode("utf-8", "replace")
+        if "\n__STATUS__" not in out:
+            raise OSError("curl failed: " + r.stderr.decode("utf-8", "replace")[:200])
+        text, code = out.rsplit("\n__STATUS__", 1)
+        code = int(code.strip() or 0)
+    else:
+        req = urllib.request.Request(url, data=payload.encode("utf-8"), headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                code, text = resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            code, text = e.code, e.read().decode("utf-8", "replace")
+    if code >= 400 or code == 0:
+        raise ApiError(code, text)
+    return decode(text, code)
+
+
+def http_get_json(url, headers):
+    req = urllib.request.Request(url, headers=dict({"User-Agent": bk.UA}, **headers))
+    return json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace"))
+
+
+_GM = None
+
+
+def gemini_models():
+    """The flash models this key can really use today (asked from the service, because model names are retired over time), newest first; the 'latest' alias as the last resort."""
+    global _GM
+    if _GM is not None:
+        return _GM
+    env = os.environ.get("GEMINI_MODELS")
+    if env:
+        _GM = [m.strip() for m in env.split(",") if m.strip()]
+        return _GM
+    found = []
+    try:
+        d = http_get_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+        skip = ("preview", "exp", "image", "tts", "live", "audio", "thinking", "robotics", "computer", "embedding", "vision", "native")
+        for m in d.get("models", []):
+            n = m.get("name", "").replace("models/", "")
+            if n.startswith("gemini-") and "flash" in n and "generateContent" in m.get("supportedGenerationMethods", []) and not any(w in n for w in skip):
+                v = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+                found.append((-(float(v.group(1)) if v else 0.0), "lite" in n, n))
+    except Exception as ex:
+        print("  ! gemini model list", type(ex).__name__, getattr(ex, "code", ""))
+    names = [n for _, _, n in sorted(found)][:3]
+    if "gemini-flash-latest" not in names:
+        names.append("gemini-flash-latest")
+    _GM = names
+    print("gemini models:", _GM)
+    return _GM
 
 
 def providers():
@@ -232,8 +331,8 @@ def providers():
         for m in os.environ.get("PREMISE_MODELS", "openai/gpt-4.1-mini,openai/gpt-4o-mini").split(","):
             p.append(("github:" + m, "github", m.strip()))
     if os.environ.get("GEMINI_API_KEY"):
-        for m in os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.0-flash,gemini-flash-latest").split(","):
-            p.append(("gemini:" + m, "gemini", m.strip()))
+        for m in gemini_models():
+            p.append(("gemini:" + m, "gemini", m))
     return p
 
 
@@ -242,7 +341,7 @@ def ask_model(user_text):
     for name, kind, model in providers():
         if name in DEAD:
             continue
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 if kind == "github":
                     d = post("https://models.github.ai/inference/chat/completions",
@@ -254,19 +353,23 @@ def ask_model(user_text):
                          {"systemInstruction": {"parts": [{"text": SYSTEM}]}, "contents": [{"role": "user", "parts": [{"text": user_text}]}],
                           "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}})
                 return d["candidates"][0]["content"]["parts"][0]["text"]
-            except urllib.error.HTTPError as e:
-                print("  ! %s HTTP %s" % (name, e.code))
+            except ApiError as e:
+                print("  ! %s HTTP %s %s" % (name, e.code, (e.body or "")[:200].replace("\n", " ")))
                 if e.code == 429:
-                    time.sleep(20 * (attempt + 1))
-                    continue
+                    time.sleep(30 * (attempt + 1)); continue
+                if e.code in (500, 502, 503, 504):
+                    time.sleep(15 * (attempt + 1)); continue            # the service is busy: wait and ask again
                 if e.code in (401, 403):
                     DEAD.update(n for n, k, _ in providers() if k == kind)          # no access with this credential: skip every model of it
                 else:
                     DEAD.add(name)                                                    # unknown model or bad request: next model
                 break
+            except (KeyError, IndexError, TypeError) as ex:
+                print("  ! %s unexpected answer shape (%s)" % (name, type(ex).__name__))
+                DEAD.add(name); break
             except Exception as ex:
                 print("  ! %s %s" % (name, type(ex).__name__))
-                time.sleep(5)
+                time.sleep(10 * (attempt + 1))
         else:
             DEAD.add(name)
     return None
