@@ -219,6 +219,9 @@ SYSTEM = (
     "what the story is about, answer null for that item. Reply with JSON only: {\"items\":[{\"i\":<number>,\"premise\":<string or null>}]}.")
 
 DEAD = set()
+FAILS = {}                 # model name -> how many times it failed to answer in this run (three and it is left alone)
+LAST_OK = [None]           # the model that answered last: it is asked first
+GH_OK = [None]             # the way of asking GitHub Models that worked
 
 
 class ApiError(Exception):
@@ -256,7 +259,7 @@ def decode(text, code=200):
     raise ValueError("unreadable body")
 
 
-def post(url, headers, body, timeout=120):
+def post(url, headers, body, timeout=90):
     """POST a JSON body. Uses curl when it exists (follows redirects, handles compression, exactly like the services' own documentation), else urllib."""
     payload = json.dumps(body)
     hdrs = {"Content-Type": "application/json", "User-Agent": bk.UA, "Accept-Encoding": "identity"}
@@ -326,6 +329,12 @@ def gemini_models():
 
 
 def providers():
+    p = _providers()
+    ok = LAST_OK[0]
+    return sorted(p, key=lambda x: 0 if x[0] == ok else 1)       # the model that answered last goes first (the sort keeps the rest in order)
+
+
+def _providers():
     p = []
     if os.environ.get("GITHUB_TOKEN"):
         for m in os.environ.get("PREMISE_MODELS", "openai/gpt-4.1-mini,openai/gpt-4o-mini").split(","):
@@ -336,42 +345,74 @@ def providers():
     return p
 
 
+def gh_chat(model, user_text):
+    """GitHub Models, asked in the ways its documentation and its older address allow; the first way that returns a readable answer is kept for the rest of the run."""
+    auth = {"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"]}
+    body = {"model": model, "temperature": 0.4, "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_text}]}
+    variants = [
+        ("https://models.github.ai/inference/chat/completions", dict(auth, **{"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})),
+        ("https://models.github.ai/inference/chat/completions", dict(auth, **{"Accept": "application/json"})),
+        ("https://models.inference.ai.azure.com/chat/completions", dict(auth, **{"Accept": "application/json"})),
+    ]
+    order = ([variants[GH_OK[0]]] if GH_OK[0] is not None else []) + [v for i, v in enumerate(variants) if i != GH_OK[0]]
+    last = None
+    for url, headers in order:
+        try:
+            d = post(url, headers, body)
+            GH_OK[0] = variants.index((url, headers)) if (url, headers) in variants else None
+            return d["choices"][0]["message"]["content"]
+        except ApiError as e:
+            if e.code in (429, 500, 502, 503, 504):
+                raise                                                    # busy: the caller waits and asks again
+            print("  ! github way %s: HTTP %s %s" % (url.split("/")[2], e.code, (e.body or "")[:120].replace("\n", " ")))
+            last = e
+        except (ValueError, KeyError, IndexError, TypeError) as ex:
+            print("  ! github way %s: unreadable (%s)" % (url.split("/")[2], type(ex).__name__))
+            last = ex
+    raise last if last else ValueError("no way worked")
+
+
 def ask_model(user_text):
     """Returns the model's raw text, or None when every provider is out of reach right now."""
     for name, kind, model in providers():
         if name in DEAD:
             continue
-        for attempt in range(4):
+        for attempt in range(3):
             try:
                 if kind == "github":
-                    d = post("https://models.github.ai/inference/chat/completions",
-                             {"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"], "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
-                             {"model": model, "temperature": 0.4, "response_format": {"type": "json_object"},
-                              "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_text}]})
-                    return d["choices"][0]["message"]["content"]
+                    out = gh_chat(model, user_text); LAST_OK[0] = name; return out
                 d = post("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
                          {"systemInstruction": {"parts": [{"text": SYSTEM}]}, "contents": [{"role": "user", "parts": [{"text": user_text}]}],
                           "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}})
-                return d["candidates"][0]["content"]["parts"][0]["text"]
+                out = d["candidates"][0]["content"]["parts"][0]["text"]; LAST_OK[0] = name
+                return out
             except ApiError as e:
                 print("  ! %s HTTP %s %s" % (name, e.code, (e.body or "")[:200].replace("\n", " ")))
                 if e.code == 429:
                     time.sleep(30 * (attempt + 1)); continue
                 if e.code in (500, 502, 503, 504):
-                    time.sleep(15 * (attempt + 1)); continue            # the service is busy: wait and ask again
+                    time.sleep(10 * (attempt + 1)); continue            # the service is busy: wait and ask again
                 if e.code in (401, 403):
                     DEAD.update(n for n, k, _ in providers() if k == kind)          # no access with this credential: skip every model of it
                 else:
                     DEAD.add(name)                                                    # unknown model or bad request: next model
                 break
-            except (KeyError, IndexError, TypeError) as ex:
-                print("  ! %s unexpected answer shape (%s)" % (name, type(ex).__name__))
-                DEAD.add(name); break
+            except (KeyError, IndexError, TypeError, ValueError) as ex:
+                # an answer that cannot be read is not going to be readable on the next try: GitHub Models (every way was tried) is left alone, a Gemini model too
+                print("  ! %s unexpected answer (%s)" % (name, type(ex).__name__))
+                if kind == "github":
+                    DEAD.update(n for n, k, _ in providers() if k == "github")
+                else:
+                    DEAD.add(name)
+                break
             except Exception as ex:
                 print("  ! %s %s" % (name, type(ex).__name__))
                 time.sleep(10 * (attempt + 1))
         else:
-            DEAD.add(name)
+            FAILS[name] = FAILS.get(name, 0) + 1                     # three failed rounds in a run and the model is left alone
+            if FAILS[name] >= 3:
+                DEAD.add(name)
     return None
 
 

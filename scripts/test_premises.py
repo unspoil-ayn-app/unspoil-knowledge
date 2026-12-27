@@ -89,11 +89,39 @@ def fake_post(url, headers, body, timeout=120):
 bp.post = fake_post
 if REAL_ASK("q") != "answer" or len(calls) != 3: print("FAIL retry on 503", calls); fails += 1
 bp.DEAD.clear(); calls.clear(); seq = [bp.ApiError(404, "no such model"), {"choices": [{"message": {"content": "second"}}]}]
-if REAL_ASK("q") != "second" or calls[0] == calls[1]: print("FAIL next model after 404", calls); fails += 1
+# a 404 is first met with the other ways of asking, then the next model: the answer of the second try is what counts
+if REAL_ASK("q") != "second": print("FAIL answer after a 404", calls); fails += 1
+bp.DEAD.clear(); calls.clear(); bp.GH_OK[0] = None; seq = [bp.ApiError(404, "x"), bp.ApiError(404, "x"), bp.ApiError(404, "x"), {"choices": [{"message": {"content": "next model"}}]}]
+if REAL_ASK("q") != "next model" or calls[0] == calls[3]: print("FAIL next model after three 404", calls); fails += 1
 bp.DEAD.clear(); calls.clear(); seq = [bp.ApiError(403, "no access")]
 if REAL_ASK("q") is not None or len([n for n, _, _ in bp.providers() if n not in bp.DEAD]) != 0: print("FAIL 403 must stop the provider"); fails += 1
 bp.DEAD.clear(); seq = [{"unexpected": 1}, {"unexpected": 1}]
 if REAL_ASK("q") is not None: print("FAIL odd shape"); fails += 1
+
+# GitHub Models: the ways of asking are tried in turn, the one that works is kept, an unreadable answer everywhere leaves GitHub alone
+bp.DEAD.clear(); bp.GH_OK[0] = None; bp.FAILS.clear(); bp.LAST_OK[0] = None
+urls = []
+def fake_gh(url, headers, body, timeout=90):
+    urls.append(url)
+    if "azure" in url: return {"choices": [{"message": {"content": "azure ok"}}]}
+    raise ValueError("unreadable body")
+bp.post = fake_gh
+if REAL_ASK("q") != "azure ok" or bp.GH_OK[0] != 2: print("FAIL third way", bp.GH_OK, urls); fails += 1
+urls.clear()
+if REAL_ASK("q") != "azure ok" or "azure" not in urls[0]: print("FAIL the working way must be asked first", urls); fails += 1
+bp.DEAD.clear(); bp.GH_OK[0] = None
+def fake_none(url, headers, body, timeout=90): raise ValueError("unreadable body")
+bp.post = fake_none
+if REAL_ASK("q") is not None or [n for n, k, _ in bp.providers() if k == "github" and n not in bp.DEAD]: print("FAIL unreadable everywhere must stop GitHub"); fails += 1
+# the model that answered last is asked first; a model that fails three rounds is left alone
+os.environ["GEMINI_API_KEY"] = "k"; bp._GM = ["g-one", "g-two"]; bp.DEAD.clear(); bp.LAST_OK[0] = "gemini:g-two"
+if bp.providers()[0][0] != "gemini:g-two": print("FAIL last good model first"); fails += 1
+bp.LAST_OK[0] = None; bp.FAILS.clear(); bp.DEAD.clear(); os.environ.pop("GITHUB_TOKEN", None)
+def fake_busy(url, headers, body, timeout=90): raise bp.ApiError(503, "busy")
+bp.post = fake_busy
+for _ in range(3): REAL_ASK("q")
+if "gemini:g-one" not in bp.DEAD: print("FAIL three failed rounds must leave a model alone", bp.FAILS, bp.DEAD); fails += 1
+os.environ.pop("GEMINI_API_KEY", None)
 _t.sleep = _sleep
 print("premise tests:", "all passed" if not fails else "%d FAILED" % fails)
 sys.exit(1 if fails else 0)

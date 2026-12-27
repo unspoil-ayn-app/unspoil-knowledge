@@ -242,10 +242,28 @@ LEAK_VERBS = (r"dies|died|dead|killed|kills|survives|survived|returns|returned|i
 SPOILER_CUES = re.compile(r"\b(spoilers?|leak(?:s|ed)?|revealed|ending|post-?credits?|mid-?credits?|credits? scene|who dies|cameos?|twist)\b", re.I)
 
 
+_GD = {"last": 0.0, "fails": 0}
+
+
 def gdelt_items(title):
-    """Headlines of the last days that talk about spoilers or leaks of this title (GDELT, open, no key). Returns [(source, headline)]."""
-    q = urllib.parse.quote('"%s" (spoilers OR leak OR leaked OR ending OR "post-credits")' % title)
-    d = jget("https://api.gdeltproject.org/api/v2/doc/doc?query=%s&mode=artlist&format=json&maxrecords=60&timespan=3d" % q)
+    """Headlines of the last days that talk about spoilers or leaks of this title (GDELT, open, no key). Returns [(source, headline)].
+    GDELT answers one request per five seconds, and its query language refuses titles in other scripts, so: a pause between requests, one patient retry,
+    only Latin titles, and after three failures in a row it is left alone for the rest of the run."""
+    if _GD["fails"] >= 3 or not re.match(r"^[\x20-\x7e]+$", title):
+        return []
+    q = urllib.parse.quote('"%s" (spoilers OR leak OR leaked OR ending OR "post-credits")' % title.replace('"', ""))
+    url = "https://api.gdeltproject.org/api/v2/doc/doc?query=%s&mode=artlist&format=json&maxrecords=60&timespan=3d" % q
+    d = None
+    for attempt in range(2):
+        wait = 5.6 - (time.time() - _GD["last"])
+        if wait > 0:
+            time.sleep(wait)
+        _GD["last"] = time.time()
+        d = jget(url)
+        if d is not None:
+            break
+        time.sleep(12)
+    _GD["fails"] = 0 if d is not None else _GD["fails"] + 1
     out = []
     for a in (d or {}).get("articles", []):
         if a.get("title") and a.get("domain"):

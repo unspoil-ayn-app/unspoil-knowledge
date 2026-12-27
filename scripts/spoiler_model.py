@@ -99,8 +99,13 @@ def keys(text, typ, pkg, account=None, tkey=None, ev=None):
     return text_keys, ctx
 
 
-def features(text, typ, pkg, account=None, tkey=None, ev=None):
+def features(text, typ, pkg, account=None, tkey=None, ev=None, title_only=False):
+    """title_only: only the features that belong to one title (its words and its own marker). The cloud trainer learns from news and encyclopedia text, whose
+    style is not the style of posts, so it publishes only what is about a title (a character, a scene, a place), never the style of the writing."""
     tk, ck = keys(text, typ, pkg, account, tkey, ev)
+    if title_only:
+        tk = [k for k in tk if k.startswith("t:")]
+        ck = [k for k in ck if k.startswith("title:")]
     scale = 0.0 if not tk else 1.0 / math.sqrt(len(tk))
     idx = [fnv(k) for k in tk] + [fnv(k) for k in ck]
     vals = [scale] * len(tk) + [1.0] * len(ck)
